@@ -1,0 +1,13 @@
+# Never commit credentials, tokens or per-person state.
+*.env
+azure.env
+config.json
+token_cache.json
+sync_state.json
+sync_report.txt
+.elentra-sync/
+venv/
+__pycache__/
+*.pyc
+*.zip
+.DS_Store
