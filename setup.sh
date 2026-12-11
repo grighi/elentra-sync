@@ -13,7 +13,7 @@
 #   ELENTRA_SOURCE    Outlook calendar to copy FROM   (default: Elentra)
 #   ELENTRA_DEST      calendar to copy INTO           (default: Elentra - Personalized)
 #   ELENTRA_LOCATION  Azure region                    (default: northcentralus)
-#   ELENTRA_RG        resource group name             (default: elentra-sync-rg)
+#   ELENTRA_RG        resource group name             (default: elentra-sync-student-rg)
 #   ELENTRA_ASSUME_YES=1   skip confirmation prompts
 #
 set -euo pipefail
@@ -26,7 +26,7 @@ CONTAINER="sync-state"
 SCHEDULE="0 0 */12 * * *"          # 00:00 and 12:00 UTC
 TAG="elentra-sync=1"
 
-ELENTRA_RG="${ELENTRA_RG:-elentra-sync-rg}"
+ELENTRA_RG="${ELENTRA_RG:-elentra-sync-student-rg}"
 ELENTRA_SOURCE="${ELENTRA_SOURCE:-}"
 ELENTRA_DEST="${ELENTRA_DEST:-}"
 ELENTRA_LOCATION="${ELENTRA_LOCATION:-northcentralus}"
@@ -102,7 +102,7 @@ setup_python() {
 save_env() {
   mkdir -p "$STATE_DIR"
   {
-    for v in RG LOCATION FUNC STORAGE APP_ID TENANT_ID SOURCE DEST; do
+    for v in RG RG_OWNED LOCATION FUNC STORAGE APP_ID TENANT_ID SOURCE DEST; do
       printf '%s=%q\n' "$v" "${!v}"
     done
   } > "$ENV_FILE"
@@ -277,9 +277,14 @@ cmd_install() {
   note "App: $app_name ($APP_ID)"
 
   say "Creating Azure resources"
+  RG_OWNED=1
   if az group show -n "$RG" >/dev/null 2>&1; then
-    [[ "$(az group show -n "$RG" --query 'tags."elentra-sync"' -o tsv)" == "1" ]] \
-      || die "Resource group '$RG' already exists and was not created by this tool. Set ELENTRA_RG to another name."
+    # Reuse an existing group. If this tool did not create it, remember
+    # that so `remove` never deletes the group itself.
+    if [[ "$(az group show -n "$RG" --query 'tags."elentra-sync"' -o tsv)" != "1" ]]; then
+      RG_OWNED=0
+      note "Resource group '$RG' already exists; reusing it (it will not be deleted by 'remove')."
+    fi
     LOCATION="$(az group show -n "$RG" --query location -o tsv)"
   else
     local flex loc picked=""
@@ -346,6 +351,20 @@ cmd_install() {
     write_config "$work"
   done
   note "Found source calendar: $SOURCE"
+
+  # A destination calendar that already exists but has no saved sync state
+  # here would be filled a second time (duplicates) if something else
+  # already syncs into it.
+  if printf '%s\n' "$names" | grep -Fxq -- "$DEST" \
+     && [[ "$(az storage blob exists -c "$CONTAINER" -n sync_state.json --connection-string "$CS" --query exists -o tsv)" != "true" ]]; then
+    echo
+    note "WARNING: a calendar named '$DEST' already exists in Outlook."
+    note "If another copy of this sync (or an older setup) already fills it,"
+    note "you will get duplicate events. Choose a different destination name"
+    note "(e.g. ELENTRA_DEST='Elentra - Copy') unless that calendar is empty."
+    confirm "Continue and add events to the existing '$DEST' calendar?" \
+      || die "Cancelled. Nothing was synced."
+  fi
   save_env
 
   say "Saving settings"
@@ -400,14 +419,30 @@ cmd_relogin() {
 
 cmd_remove() {
   require_az; load_env
-  say "This will DELETE the resource group '$RG' (the function, storage and your saved sign-in)"
+  local owned=0
+  if [[ "${RG_OWNED:-0}" == "1" ]] \
+     && [[ "$(az group show -n "$RG" --query 'tags."elentra-sync"' -o tsv 2>/dev/null)" == "1" ]]; then
+    owned=1
+  fi
+  if [[ $owned == 1 ]]; then
+    say "This will DELETE the resource group '$RG' (the function, storage and your saved sign-in)"
+  else
+    say "This will delete the function app '$FUNC' and storage account '$STORAGE' (and your saved sign-in)"
+    note "Resource group '$RG' was not created by this tool, so it is left in place."
+  fi
   note "and the app registration. Your Outlook calendars are NOT touched."
   confirm "Delete everything created by Elentra Sync?" || die "Cancelled."
-  [[ "$(az group show -n "$RG" --query 'tags."elentra-sync"' -o tsv 2>/dev/null)" == "1" ]] \
-    || die "Resource group '$RG' was not created by this tool; refusing to delete it."
-  az group delete -n "$RG" --yes -o none
+  if [[ $owned == 1 ]]; then
+    az group delete -n "$RG" --yes -o none
+  else
+    az functionapp delete -n "$FUNC" -g "$RG" -o none 2>/dev/null || true
+    az storage account delete -n "$STORAGE" -g "$RG" --yes -o none 2>/dev/null || true
+    az monitor app-insights component delete --app "$FUNC" -g "$RG" -o none 2>/dev/null || true
+  fi
   az ad app delete --id "$APP_ID" 2>/dev/null || true
   rm -f "$ENV_FILE"
+  rm -rf "$STATE_DIR/venv"
+  rmdir "$STATE_DIR" 2>/dev/null || true
   say "Removed. You can delete the '$DEST' calendar in Outlook yourself if you like."
 }
 
